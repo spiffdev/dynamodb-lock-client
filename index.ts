@@ -27,6 +27,11 @@ export interface FailOpenConfig {
     leaseUnit: LeaseUnit;
     trustLocalTime?: boolean;
     retryCount?: number;
+    /**
+     * Extra attributes to write to every lock record. Provide a function to
+     * compute values per write; it receives the lock record's creation time.
+     */
+    additionalAttributes?: Record<string, any> | ((createdAt: Date) => Record<string, any>);
 }
 
 interface LockData extends FailOpenConfig {
@@ -79,6 +84,33 @@ function getMsForLease(time: number, unit: string): number {
         default:
             throw new Error(`Invalid lease unit: ${unit}`);
     }
+}
+
+function buildLockItem(
+    config: FailOpenConfig,
+    data: {
+        partitionID: string | number;
+        ownerName: string | undefined;
+        recordVersionNumber: string;
+    },
+): Record<string, any> {
+    const createdAt = new Date();
+    const additionalAttributes =
+        typeof config.additionalAttributes === "function"
+            ? config.additionalAttributes(createdAt)
+            : config.additionalAttributes;
+    const item: Record<string, any> = {
+        ...additionalAttributes,
+        [config.partitionKey]: data.partitionID,
+        leaseDuration: getMsForLease(config.leaseDuration || 10000, config.leaseUnit).toString(),
+        ownerName: data.ownerName,
+        recordVersionNumber: data.recordVersionNumber,
+        createdAt: createdAt.toISOString(),
+    };
+    if (config.trustLocalTime) {
+        item.lockAcquiredTimeUnixMs = createdAt.getTime();
+    }
+    return item;
 }
 
 export class FailOpenError extends Error {
@@ -176,24 +208,16 @@ export class FailOpen<PartitionTableKeyType extends string | number | Record<str
     }
 
     private acquireNewLock(dataBag: AcquireLockData, callback: (error: Error | undefined, lock?: Lock) => void) {
+        const item = buildLockItem(this.config, dataBag);
+        if (dataBag.sortID) {
+            item[this.config.sortKey!] = dataBag.sortID;
+        }
         const params: PutCommandInput = {
             TableName: this.config.lockTable,
-            Item: {
-                [this.config.partitionKey]: dataBag.partitionID,
-                leaseDuration: getMsForLease(this.config.leaseDuration || 10000, this.config.leaseUnit).toString(),
-                ownerName: dataBag.ownerName,
-                recordVersionNumber: dataBag.recordVersionNumber,
-                createdAt: new Date().toISOString(),
-            },
+            Item: item,
             ConditionExpression: buildAttributeNotExistsExpression(this.config.sortKey),
             ExpressionAttributeNames: buildExpressionAttributeNames(this.config.partitionKey, this.config.sortKey),
         };
-        if (this.config.trustLocalTime) {
-            params.Item!["lockAcquiredTimeUnixMs"] = new Date().getTime();
-        }
-        if (dataBag.sortID) {
-            params.Item![this.config.sortKey!] = dataBag.sortID;
-        }
         return this.tryAcquireLock(params, dataBag, callback);
     }
 
@@ -202,15 +226,13 @@ export class FailOpen<PartitionTableKeyType extends string | number | Record<str
         lock: LockData,
         callback: (error: Error | undefined, lock?: Lock) => void,
     ) {
+        const item = buildLockItem(this.config, dataBag);
+        if (dataBag.sortID) {
+            item[this.config.sortKey!] = dataBag.sortID;
+        }
         const params: PutCommandInput = {
             TableName: this.config.lockTable,
-            Item: {
-                [this.config.partitionKey]: dataBag.partitionID,
-                leaseDuration: getMsForLease(this.config.leaseDuration || 10000, this.config.leaseUnit).toString(),
-                ownerName: dataBag.ownerName,
-                recordVersionNumber: dataBag.recordVersionNumber,
-                createdAt: new Date().toISOString(),
-            },
+            Item: item,
             ConditionExpression: `${buildAttributeNotExistsExpression(
                 this.config.sortKey,
             )} or (recordVersionNumber = :recordVersionNumber)`,
@@ -219,12 +241,6 @@ export class FailOpen<PartitionTableKeyType extends string | number | Record<str
                 ":recordVersionNumber": lock.recordVersionNumber,
             },
         };
-        if (this.config.trustLocalTime) {
-            params.Item!.lockAcquiredTimeUnixMs = new Date().getTime();
-        }
-        if (dataBag.sortID) {
-            params.Item![this.config.sortKey!] = dataBag.sortID;
-        }
         return this.tryAcquireLock(params, dataBag, callback);
     }
 
@@ -261,6 +277,7 @@ export class FailOpen<PartitionTableKeyType extends string | number | Record<str
                     sortID: dataBag.sortID,
                     sortKey: this.config.sortKey,
                     trustLocalTime: this.config.trustLocalTime,
+                    additionalAttributes: this.config.additionalAttributes,
                 }),
             );
         });
@@ -330,15 +347,17 @@ export class Lock extends events.EventEmitter {
     private refreshLock() {
         this.refreshing = true;
         const newGuid = crypto.randomUUID();
+        const item = buildLockItem(this.config, {
+            partitionID: this.config.partitionID,
+            ownerName: this.config.ownerName,
+            recordVersionNumber: newGuid,
+        });
+        if (this.config.sortKey) {
+            item[this.config.sortKey] = this.config.sortID;
+        }
         const params: PutCommandInput = {
             TableName: this.config.lockTable,
-            Item: {
-                [this.config.partitionKey]: this.config.partitionID,
-                leaseDuration: getMsForLease(this.config.leaseDuration || 10000, this.config.leaseUnit).toString(),
-                ownerName: this.config.ownerName,
-                recordVersionNumber: newGuid,
-                createdAt: new Date().toISOString(),
-            },
+            Item: item,
             ConditionExpression: `${buildAttributeExistsExpression(
                 this.config.sortKey,
             )} and recordVersionNumber = :recordVersionNumber`,
@@ -347,12 +366,6 @@ export class Lock extends events.EventEmitter {
                 ":recordVersionNumber": this.recordVersionNumber,
             },
         };
-        if (this.config.trustLocalTime) {
-            params.Item!.lockAcquiredTimeUnixMs = new Date().getTime();
-        }
-        if (this.config.sortKey) {
-            params.Item![this.config.sortKey] = this.config.sortID;
-        }
         this.config.dynamodb.send(new PutCommand(params), (error) => {
             this.refreshing = false;
             if (this.refreshCallback) {
